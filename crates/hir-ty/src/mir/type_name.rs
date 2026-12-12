@@ -424,8 +424,46 @@ fn write_ty<'db>(db: &'db dyn HirDatabase, out: &mut Spelled, ty: Ty<'db>) -> Op
             }
         },
         TyKind::Closure(id, args) => {
-            let func = written_in(id.0.loc(db))?;
-            write_closure(db, out, func.0, args.as_closure().parent_args(), func.1, Named::Kept)?;
+            let func = match written_in(id.0.loc(db)) {
+                Some(func) => func,
+                None if out.spelling == Spelling::TypeName => {
+                    // The exact path of a closure is not stable or required by type_name.
+                    out.push_str("{{closure}}");
+                    return Some(());
+                }
+                None => return None,
+            };
+            if out.spelling == Spelling::TypeName {
+                // `core::any::type_name` names the closure itself as `{{closure}}`; only
+                // debugger information names the closure environment (`{closure_env#N}`).
+                // Some generic closures cannot be spelled fully here (their parent arguments
+                // can themselves contain erased closures), so use the allowed placeholder
+                // instead of refusing to compile the caller.
+                let mut named = Spelled::new(Spelling::TypeName);
+                if write_closure(
+                    db,
+                    &mut named,
+                    func.0,
+                    args.as_closure().parent_args(),
+                    func.1,
+                    Named::Code,
+                )
+                .is_some()
+                {
+                    out.push_str(&named.text);
+                } else {
+                    out.push_str("{{closure}}");
+                }
+            } else {
+                write_closure(
+                    db,
+                    out,
+                    func.0,
+                    args.as_closure().parent_args(),
+                    func.1,
+                    Named::Kept,
+                )?;
+            }
         }
         TyKind::Coroutine(id, args) => {
             let func = written_in(id.0.loc(db))?;
