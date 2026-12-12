@@ -163,7 +163,9 @@ impl WorkerConfig {
         }
         for krate in crates {
             args.push("--crate".into());
-            args.push(krate.strip_prefix(root).unwrap_or(krate).into());
+            args.push(
+                crate::cargo::relative_to(root, krate).unwrap_or_else(|| krate.clone()).into(),
+            );
         }
         args
     }

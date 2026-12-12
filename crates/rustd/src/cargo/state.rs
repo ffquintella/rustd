@@ -329,9 +329,10 @@ impl Staged {
         }
         let root = metadata.workspace_root.clone().into_std_path_buf();
         let ahead = project(asked, &std::env::current_dir()?, &metadata).ok().map(|project| {
+            let project = dunce::canonicalize(&project).unwrap_or(project);
             let config = WorkerConfig {
                 repository: repository(&root),
-                project: project.strip_prefix(&root).unwrap_or(Path::new("")).to_owned(),
+                project: relative_to(&root, &project).unwrap_or_else(|| project.clone()),
                 cfg_test: false,
                 selection: asked.selection(),
                 env: worker_env(),
@@ -641,7 +642,7 @@ impl State {
         };
         let config = |unit_test: bool| WorkerConfig {
             repository: repository(&root),
-            project: project.strip_prefix(&root).unwrap_or(Path::new("")).to_owned(),
+            project: relative_to(&root, &project).unwrap_or_else(|| project.clone()),
             cfg_test: unit_test,
             selection: asked.selection(),
             env: worker_env(),
@@ -1028,6 +1029,34 @@ fn project(asked: &Invocation, cwd: &Path, metadata: &Metadata) -> Result<PathBu
     nearest.map(Path::to_owned).ok_or("no Cargo.toml here".to_owned())
 }
 
+/// Paths returned by cargo metadata and paths resolved from the process working directory
+/// can differ in spelling on case-insensitive filesystems (notably MSYS2 on Windows). Keep
+/// the project relative to the canonical workspace root without silently turning a failed
+/// prefix check into an empty path, which would make the worker load the workspace root.
+pub(crate) fn relative_to(root: &Path, path: &Path) -> Option<PathBuf> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Some(relative.to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let root = root.to_string_lossy().replace('/', "\\");
+        let path = path.to_string_lossy().replace('/', "\\");
+        let root = root.trim_end_matches('\\');
+        if path.len() >= root.len()
+            && path.get(..root.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(root))
+        {
+            if path.len() == root.len() {
+                return Some(PathBuf::new());
+            }
+            if !path[root.len()..].starts_with('\\') {
+                return None;
+            }
+            return Some(PathBuf::from(&path[root.len() + 1..]));
+        }
+    }
+    None
+}
+
 /// Why the toolchain cargo builds with is not one rustd compiles for, when it is not: it
 /// is another release than the one rustd has the layouts of, or the source of its standard
 /// library, which the daemon compiles from, is not installed.
@@ -1253,6 +1282,22 @@ fn rerun_guards(package: &Package, script: &BuildScript) -> Vec<Guard> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_is_relative_when_windows_path_case_differs() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                relative_to(Path::new(r"E:\Dev\solum"), Path::new(r"e:\dev\solum\apps\solum_gui")),
+                Some(PathBuf::from(r"apps\solum_gui"))
+            );
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            relative_to(Path::new("/workspace"), Path::new("/workspace/apps/gui")),
+            Some(PathBuf::from("apps/gui"))
+        );
+    }
 
     #[test]
     fn a_program_is_run_with_the_libraries_cargo_runs_it_with() {

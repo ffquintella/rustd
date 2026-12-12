@@ -16,7 +16,7 @@ pub(crate) mod script;
 mod select;
 mod state;
 
-pub(crate) use state::running;
+pub(crate) use state::{relative_to, running};
 mod switch;
 mod units;
 

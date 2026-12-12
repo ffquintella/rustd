@@ -135,9 +135,11 @@ struct Args {
 
 impl Args {
     /// What `path` is called in the checkout, when it is a file of it.
-    fn inside<'a>(&self, path: &'a Path) -> Option<&'a Path> {
-        let base = self.base.as_deref().and_then(|base| path.strip_prefix(base).ok());
-        path.strip_prefix(&self.checkout).ok().or(base)
+    fn inside(&self, path: &Path) -> Option<PathBuf> {
+        self.base
+            .as_deref()
+            .and_then(|base| crate::cargo::relative_to(base, path))
+            .or_else(|| crate::cargo::relative_to(&self.checkout, path))
     }
 
     /// The crates that are built into the program's object, the one asked for first.
@@ -338,9 +340,11 @@ fn as_rustc_names(path: String) -> String {
 
 impl Resolver<'_> {
     /// What `path` is called in the checkout, when it is a file of it.
-    fn inside<'a>(&self, path: &'a Path) -> Option<&'a Path> {
-        let base = self.base.as_deref().and_then(|base| path.strip_prefix(base).ok());
-        path.strip_prefix(&self.root).ok().or(base)
+    fn inside(&self, path: &Path) -> Option<PathBuf> {
+        self.base
+            .as_deref()
+            .and_then(|base| crate::cargo::relative_to(base, path))
+            .or_else(|| crate::cargo::relative_to(&self.root, path))
     }
 
     /// The function's path as `rustc-demangle` prints its v0 symbol.
@@ -552,7 +556,7 @@ impl Resolver<'_> {
         }
         let name = Crate::from(krate).display_name(self.db)?;
         let root = self.crate_root(krate.into())?;
-        let root = self.inside(&root).unwrap_or(&root);
+        let root = self.inside(&root).unwrap_or(root);
         let mut named = format!("rustd crate {} {}", name.crate_name(), root.display());
         // The unit tests of a library are a second build of its source, beside the library.
         if is_tested(self.db, krate) {
@@ -1778,7 +1782,7 @@ fn stale_copies(db: &RootDatabase, table: &SymbolTable, args: &Args) -> Option<S
             "the crates of the program differ in `overflow-checks` and {} was written after \
              rustc built it: which crate's copy of a function a call reaches is read from \
              what rustc built, so cargo has to build first",
-            args.inside(written).unwrap_or(written).display()
+            args.inside(written).unwrap_or_else(|| written.to_owned()).display()
         )
     })
 }
@@ -1863,13 +1867,24 @@ fn crates_called(db: &RootDatabase, krate: &str, args: &Args) -> Vec<Crate> {
             _ if is_file && plain && !root_file_ends_with(db, *it, krate) => false,
             // Named from the checkout, or in full.
             true => crate_root_file(db, *it).is_some_and(|root| {
-                root == Path::new(krate) || args.inside(&root) == Some(Path::new(krate))
+                let named = Path::new(krate);
+                same_path(&root, named)
+                    || args.inside(&root).is_some_and(|root| {
+                        same_path(&root, named)
+                            || args.inside(named).is_some_and(|named| same_path(&root, &named))
+                    })
             }),
             false => it.display_name(db).is_some_and(|name| name.crate_name().as_str() == krate),
         })
         .filter(|it| !args.cfg_test || args.as_built(db, *it, krate))
         .filter(|it| !doctest::is_documented(db, (*it).into()))
         .collect()
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    left == right
+        || crate::cargo::relative_to(left, right).is_some_and(|it| it.as_os_str().is_empty())
+        || crate::cargo::relative_to(right, left).is_some_and(|it| it.as_os_str().is_empty())
 }
 
 /// The crates called `krate` to build: the ones rustc built into this program, when it built
@@ -6733,6 +6748,24 @@ fn report_stats(stats: &hir_ty::mir::codegen::BuildStats) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crate_root_matches_path_from_another_windows_case_spelling() {
+        let workspace = Path::new(r"E:\Dev\solum");
+        let crate_root = Path::new(r"E:\Dev\solum\apps\solum_gui\src\main.rs");
+        let cargo_path = Path::new(r"e:\dev\solum\apps\solum_gui\src\main.rs");
+        let workspace_path = Path::new(r"E:\Dev\solum\apps\solum_gui\src\main.rs");
+
+        assert!(same_path(crate_root, cargo_path));
+        assert_eq!(
+            crate::cargo::relative_to(workspace, cargo_path),
+            Some(PathBuf::from(r"apps\solum_gui\src\main.rs"))
+        );
+        let loaded_root = crate::cargo::relative_to(workspace, workspace_path).unwrap();
+        let requested_root = crate::cargo::relative_to(workspace, cargo_path).unwrap();
+        assert!(same_path(&loaded_root, &requested_root));
+        assert!(same_path(&loaded_root, Path::new(r"apps\solum_gui\src\main.rs")));
+    }
 
     #[test]
     fn library_sources_are_named_as_rustc_names_them() {
